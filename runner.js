@@ -129,7 +129,7 @@ async function listenForCommands() {
   }
 }
 
-const TELEGRAM_TITLES = [/^spots available/i];
+const TELEGRAM_TITLES = [/^spots available/i, /^spot claim/i];
 
 function onNotify(title, text) {
   log(`[notify] ${title} — ${String(text).replace(/\n/g, ' | ')}`);
@@ -154,7 +154,7 @@ function onHud(text) {
 
 function buildInitScript() {
   const userscript = fs.readFileSync(path.join(__dirname, 'subgigs_script.js'), 'utf8');
-  const env = JSON.stringify({ host: HOST, user: USER, pass: PASS });
+  const env = JSON.stringify({ host: HOST, user: USER, pass: PASS, autoClaim: /^(1|true|yes|on)$/i.test(String(process.env.AUTO_CLAIM || '')) });
 
   return (
     '(() => {\n' +
@@ -164,6 +164,7 @@ function buildInitScript() {
     '  const GM_getValue = (key, fallback) => {\n' +
     '    if (key === "sg_user" && ENV.user) return ENV.user;\n' +
     '    if (key === "sg_pass" && ENV.pass) return ENV.pass;\n' +
+    '    if (key === "sg_autoclaim") return !!ENV.autoClaim;\n' +
     '    try {\n' +
     '      const raw = localStorage.getItem("__gm_" + key);\n' +
     '      return raw == null ? fallback : JSON.parse(raw);\n' +
