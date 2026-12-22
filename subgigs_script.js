@@ -726,7 +726,25 @@
     // ---- opt-in auto-claim (AUTO_CLAIM=1) ----
     const AUTO_CLAIM = !!gmGet('sg_autoclaim', false);
     const CLAIM_KEY = 'sg_claim_pending';
-    const claimTries = new Map();
+    const TRIES_KEY = 'sg_claim_tries';
+    const MAX_CLAIM_TRIES = 5;
+    const CLAIM_WINDOW_MS = 10 * 60 * 1000;
+
+    function getTries(id) {
+        try {
+            const t = JSON.parse(gmGet(TRIES_KEY, 'null') || 'null');
+            if (t && t.id === id && Date.now() - t.at < CLAIM_WINDOW_MS) return t.n;
+        } catch (e) {}
+        return 0;
+    }
+    function recentTry(id) {
+        try {
+            const t = JSON.parse(gmGet(TRIES_KEY, 'null') || 'null');
+            return !!(t && t.id === id && Date.now() - t.at < 8000);
+        } catch (e) { return false; }
+    }
+    function setTries(id, n) { gmSet(TRIES_KEY, JSON.stringify({ id: id, n: n, at: Date.now() })); }
+    function clearTries() { gmSet(TRIES_KEY, 'null'); }
 
     function findSaveButton(campaignId) {
         const clickable = n => n && !n.disabled && n.getAttribute('aria-disabled') !== 'true';
@@ -743,29 +761,54 @@
         return null;
     }
 
+    function reloadForClaim(campaignId) {
+        gmSet(CLAIM_KEY, JSON.stringify({ id: campaignId, at: Date.now() }));
+        const target = `${location.origin}/campaigns/${campaignId}`;
+        if (location.pathname.indexOf(campaignId) !== -1) location.reload();
+        else location.href = target;
+    }
+
+    // After a click: wait, check for a hold. If none and the spot is still open, reload and try again.
     async function confirmClaim(campaignId) {
         await new Promise(r => setTimeout(r, 3000));
         await syncReservations();
         const ok = held.has(campaignId) || entered.has(campaignId);
-        desktopNotice(ok ? 'Spot claim: secured' : 'Spot claim: unconfirmed',
-            `${location.origin}/campaigns/${campaignId}\n` + (ok ? 'Submit your entry before the hold runs out.' : 'Click sent but no hold shows yet. Check manually.'));
+        if (ok) {
+            clearTries();
+            desktopNotice('Spot claim: secured',
+                `${location.origin}/campaigns/${campaignId}\nSubmit your entry before the hold runs out.`);
+            return;
+        }
+        const n = getTries(campaignId);
+        const stillOpen = spotCounts.has(campaignId);
+        if (stillOpen && n < MAX_CLAIM_TRIES) {
+            console.log(`[sg] auto-claim no hold yet, reloading (try ${n}/${MAX_CLAIM_TRIES}) ${campaignId}`);
+            reloadForClaim(campaignId);
+            return;
+        }
+        clearTries();
+        desktopNotice('Spot claim: unconfirmed',
+            `${location.origin}/campaigns/${campaignId}\n` + (stillOpen
+                ? `No hold after ${n} tries. Check manually.`
+                : 'The spot closed before a hold showed. Someone else likely took it.'));
+    }
+
+    function clickAndConfirm(campaignId, btn) {
+        const n = getTries(campaignId) + 1;
+        setTries(campaignId, n);
+        console.log(`[sg] auto-claim click try ${n} ${campaignId}`);
+        btn.click();
+        confirmClaim(campaignId);
     }
 
     async function claimSpot(campaignId) {
-        const tries = claimTries.get(campaignId) || 0;
-        if (tries >= 3 || alreadyHandled(campaignId) || Date.now() < vercelPauseUntil) return;
-        claimTries.set(campaignId, tries + 1);
+        if (alreadyHandled(campaignId) || Date.now() < vercelPauseUntil) return;
+        if (getTries(campaignId) >= MAX_CLAIM_TRIES || recentTry(campaignId)) return;
         const btn = findSaveButton(campaignId);
-        if (btn) {
-            console.log(`[sg] auto-claim click ${campaignId}`);
-            btn.click();
-            confirmClaim(campaignId);
-            return;
-        }
+        if (btn) { clickAndConfirm(campaignId, btn); return; }
         if (location.pathname.indexOf(campaignId) === -1) {
-            gmSet(CLAIM_KEY, JSON.stringify({ id: campaignId, at: Date.now() }));
             console.log(`[sg] auto-claim opening campaign page ${campaignId}`);
-            location.href = `${location.origin}/campaigns/${campaignId}`;
+            reloadForClaim(campaignId);
         }
     }
 
@@ -776,16 +819,14 @@
         gmSet(CLAIM_KEY, 'null');
         if (!AUTO_CLAIM || !isCampaignId(pending.id) || Date.now() - pending.at > 30000) return;
         if (location.pathname.indexOf(pending.id) === -1) return;
+        if (getTries(pending.id) >= MAX_CLAIM_TRIES) return;
         for (let i = 0; i < 40; i++) {
+            if (alreadyHandled(pending.id)) { clearTries(); return; }
             const btn = findSaveButton(pending.id);
-            if (btn) {
-                console.log(`[sg] auto-claim click (campaign page) ${pending.id}`);
-                btn.click();
-                confirmClaim(pending.id);
-                return;
-            }
+            if (btn) { clickAndConfirm(pending.id, btn); return; }
             await new Promise(r => setTimeout(r, 200));
         }
+        clearTries();
         desktopNotice('Spot claim: unconfirmed', `${location.origin}/campaigns/${pending.id}\nCould not find a Save a spot button.`);
     }
 
@@ -821,7 +862,7 @@
             spotCounts.forEach((n, id) => {
                 if (alertChecking.has(id) || alertSentThisOpen.has(id) || alreadyHandled(id)) return;
                 if (now - alertOpenSince.get(id) < CONFIG.alertSettleMs) return;
-                if (now - (alertLastSent.get(id) || 0) < CONFIG.alertCooldownMs) return;
+                if (!AUTO_CLAIM && now - (alertLastSent.get(id) || 0) < CONFIG.alertCooldownMs) return;
                 if (now < (alertNextCheck.get(id) || 0)) return;
                 verifyAndAlert(id);
             });
