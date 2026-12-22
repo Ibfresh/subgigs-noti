@@ -615,9 +615,9 @@
         }).catch(() => null);
     }
 
-    function fetchOpenSpots() {
-        const url = `${CONFIG.supabaseUrl}/rest/v1/campaign_capacity?select=campaign_id,spots_left&spots_left=gt.0`;
-        return fetch(url, {
+    let liveOnlyMode = 'embed';
+    function supaGet(path) {
+        return fetch(`${CONFIG.supabaseUrl}${path}`, {
             cache: 'no-store',
             headers: {
                 apikey: CONFIG.supabaseKey,
@@ -625,10 +625,27 @@
                 Accept: 'application/json'
             }
         }).then(async response => {
-            if (!response.ok) return null;
+            if (!response.ok) return { ok: false, status: response.status };
             const rows = await response.json();
-            return Array.isArray(rows) ? rows : null;
-        }).catch(() => null);
+            return Array.isArray(rows) ? { ok: true, rows } : { ok: false, status: 0 };
+        }).catch(() => ({ ok: false, status: 0 }));
+    }
+
+    // Only campaigns whose status is live (the capacity view also lists ended and draft ones)
+    async function fetchOpenSpots() {
+        if (liveOnlyMode === 'embed') {
+            const r = await supaGet('/rest/v1/campaign_capacity?select=campaign_id,spots_left,campaigns!inner(status)&campaigns.status=eq.live&spots_left=gt.0');
+            if (r.ok) return r.rows;
+            if (r.status === 400 || r.status === 404 || r.status === 406) liveOnlyMode = 'intersect';
+            return null;
+        }
+        const [cap, live] = await Promise.all([
+            supaGet('/rest/v1/campaign_capacity?select=campaign_id,spots_left&spots_left=gt.0'),
+            supaGet('/rest/v1/campaigns?select=id&status=eq.live')
+        ]);
+        if (!cap.ok || !live.ok) return null;
+        const ids = new Set(live.rows.map(x => x && x.id));
+        return cap.rows.filter(x => x && ids.has(x.campaign_id));
     }
 
     async function pollCapacity() {
@@ -707,6 +724,8 @@
 
             alertSentThisOpen.add(campaignId);
             alertLastSent.set(campaignId, Date.now());
+            alertReopened.delete(campaignId);
+            saveAlertTimes();
             const lines = [`${location.origin}/campaigns/${campaignId}`];
             if (!live.known) lines.push('Could not confirm it has opened to you.');
             if (isEntered == null) lines.push('Could not confirm you have not already entered it.');
@@ -721,6 +740,24 @@
         } finally {
             alertChecking.delete(campaignId);
         }
+    }
+
+    // alert times survive page reloads so a reload does not re-alert every open campaign
+    const ALERT_KEY = 'sg_alert_last';
+    const alertReopened = new Set();
+    function saveAlertTimes() {
+        try {
+            const cut = Date.now() - 60 * 60 * 1000;
+            const o = {};
+            alertLastSent.forEach((t, id) => { if (t > cut) o[id] = t; });
+            gmSet(ALERT_KEY, JSON.stringify(o));
+        } catch (e) {}
+    }
+    function loadAlertTimes() {
+        try {
+            const o = JSON.parse(gmGet(ALERT_KEY, '{}') || '{}');
+            Object.keys(o).forEach(id => { if (isCampaignId(id)) alertLastSent.set(id, Number(o[id]) || 0); });
+        } catch (e) {}
     }
 
     // ---- opt-in auto-claim (AUTO_CLAIM=1) ----
@@ -820,14 +857,17 @@
         if (!AUTO_CLAIM || !isCampaignId(pending.id) || Date.now() - pending.at > 30000) return;
         if (location.pathname.indexOf(pending.id) === -1) return;
         if (getTries(pending.id) >= MAX_CLAIM_TRIES) return;
-        for (let i = 0; i < 40; i++) {
+        for (let i = 0; i < 60; i++) {
             if (alreadyHandled(pending.id)) { clearTries(); return; }
             const btn = findSaveButton(pending.id);
             if (btn) { clickAndConfirm(pending.id, btn); return; }
             await new Promise(r => setTimeout(r, 200));
         }
         clearTries();
-        desktopNotice('Spot claim: unconfirmed', `${location.origin}/campaigns/${pending.id}\nCould not find a Save a spot button.`);
+        const seen = [...document.querySelectorAll('button')].slice(0, 8)
+            .map(n => `"${(n.textContent || '').trim().slice(0, 30)}"${n.disabled ? '[disabled]' : ''}`).join(', ');
+        const heading = ((document.querySelector('h1') || {}).textContent || '').trim().slice(0, 60);
+        desktopNotice('Spot claim: unconfirmed', `${location.origin}/campaigns/${pending.id}\nCould not find a Save a spot button.\nPage: ${heading || 'no heading'}\nButtons: ${seen || 'none'}`);
     }
 
     function alertTick() {
@@ -855,6 +895,7 @@
                     alertOpenSince.delete(id);
                     alertGoneSince.delete(id);
                     alertSentThisOpen.delete(id);
+                    alertReopened.add(id);
                     alertNextCheck.delete(id);
                 }
             });
@@ -862,7 +903,7 @@
             spotCounts.forEach((n, id) => {
                 if (alertChecking.has(id) || alertSentThisOpen.has(id) || alreadyHandled(id)) return;
                 if (now - alertOpenSince.get(id) < CONFIG.alertSettleMs) return;
-                if (!AUTO_CLAIM && now - (alertLastSent.get(id) || 0) < CONFIG.alertCooldownMs) return;
+                if (!(AUTO_CLAIM && alertReopened.has(id)) && now - (alertLastSent.get(id) || 0) < CONFIG.alertCooldownMs) return;
                 if (now < (alertNextCheck.get(id) || 0)) return;
                 verifyAndAlert(id);
             });
@@ -999,6 +1040,7 @@
 
     async function boot() {
         loadEntered();
+        loadAlertTimes();
         createHUD();
         preconnect(CONFIG.supabaseUrl);
         evaluateSession();
