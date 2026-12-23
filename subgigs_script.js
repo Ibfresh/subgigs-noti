@@ -641,10 +641,11 @@
         }
         const [cap, live] = await Promise.all([
             supaGet('/rest/v1/campaign_capacity?select=campaign_id,spots_left&spots_left=gt.0'),
-            supaGet('/rest/v1/campaigns?select=id&status=eq.live')
+            supabaseGet('/rest/v1/campaigns?select=id&status=eq.live')
         ]);
-        if (!cap.ok || !live.ok) return null;
-        const ids = new Set(live.rows.map(x => x && x.id));
+        // campaigns is closed to the public key, so it is read with the signed-in session
+        if (!cap.ok || !live) return null;
+        const ids = new Set(live.map(x => x && x.id));
         return cap.rows.filter(x => x && ids.has(x.campaign_id));
     }
 
