@@ -238,6 +238,9 @@ async function launch() {
       '--disable-dev-shm-usage',
       '--disable-blink-features=AutomationControlled',
       '--autoplay-policy=no-user-gesture-required',
+      // lighter pages load faster; these keep the browser cache, unlike request blocking
+      '--blink-settings=imagesEnabled=false',
+      '--disable-remote-fonts',
     ],
   });
   await context.exposeFunction('__sgNotify', onNotify);

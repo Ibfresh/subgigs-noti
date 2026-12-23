@@ -36,7 +36,6 @@
         supabaseUrl: 'https://kemvnhqbfaztwyhcerqh.supabase.co',
         supabaseKey: 'sb_publishable_p1bpyo6pXEiVtXTVso4W_A_XYfLmOqv',
 
-        alertSettleMs: 1000,
         alertTickMs: 300,
         alertFreshMs: 5000,
         alertRecheckMs: 2000,
@@ -736,7 +735,7 @@
             }
             console.log(`[sg] spot alert ${campaignId} spots=${left} live=${live.known ? 'checked' : 'unverified'} entered=${isEntered == null ? 'unverified' : 'no'}`);
             desktopNotice(`Spots available: ${left}`, lines.join('\n'));
-            if (AUTO_CLAIM && isEntered === false) claimSpot(campaignId);
+            if (AUTO_CLAIM && isEntered === false && !directHandles(campaignId)) claimSpot(campaignId);
         } catch (e) {
         } finally {
             alertChecking.delete(campaignId);
@@ -850,6 +849,137 @@
         }
     }
 
+    // ---- direct save: send the site's own "Save a spot" request without opening the page ----
+    const ACTION_KEY = 'sg_reserve_action';
+    const DIRECT_RETRY_MS = 2000;
+    const ACTION_RE = /createServerReference\)\("([0-9a-f]{30,})",[^)]*?"reserveCampaignSpot"\)/;
+    const directState = new Map();
+    let reserveAction = String(gmGet(ACTION_KEY, '') || '');
+    let actionLoading = null;
+
+    // The request id changes when the site is redeployed, so it is read from the site's own code
+    function loadReserveAction() {
+        if (actionLoading) return actionLoading;
+        actionLoading = (async () => {
+            const html = await fetchHtml(`${location.origin}/campaigns`);
+            if (html == null) return false;
+            const chunks = [...new Set(html.match(/\/_next\/static\/chunks\/[A-Za-z0-9_~.\-/]+?\.js/g) || [])];
+            const found = await Promise.all(chunks.map(async path => {
+                const response = await fetch(path);
+                const match = response.ok && (await response.text()).match(ACTION_RE);
+                return match ? match[1] : '';
+            }));
+            const id = found.find(Boolean) || '';
+            if (!id) {
+                console.log('[sg] direct save unavailable, using the campaign page');
+            } else if (id !== reserveAction) {
+                console.log('[sg] direct save ready');
+            }
+            reserveAction = id;
+            gmSet(ACTION_KEY, id);
+            return !!id;
+        })().catch(() => false).finally(() => { actionLoading = null; });
+        return actionLoading;
+    }
+
+    async function postReserve(campaignId) {
+        // same body React sends for the Save a spot form
+        const body = new FormData();
+        body.append('_1_campaignId', campaignId);
+        body.append('0', '[{},"$K1"]');
+        try {
+            const response = await fetch(`${location.origin}/campaigns/${campaignId}`, {
+                method: 'POST',
+                credentials: 'include',
+                cache: 'no-store',
+                redirect: 'manual',
+                priority: 'high',
+                headers: { 'Next-Action': reserveAction, Accept: 'text/x-component' },
+                body
+            });
+            if (response.status === 429 || response.status === 502 || response.status === 503) {
+                noteVercelLimit();
+                return { kind: 'unknown' };
+            }
+            if (response.status === 404) return { kind: 'stale' };
+            if (!response.ok) return { kind: 'unknown' };
+            for (const line of (await response.text()).split('\n')) {
+                const match = line.match(/^[0-9a-f]+:(\{.*\})$/);
+                if (!match) continue;
+                let data = null;
+                try { data = JSON.parse(match[1]); } catch (e) { continue; }
+                if (typeof data.success === 'string' && data.success) return { kind: 'success', message: data.success };
+                if (typeof data.error === 'string' && data.error) return { kind: 'refused', message: data.error };
+            }
+        } catch (e) {}
+        return { kind: 'unknown' };
+    }
+
+    function directHandles(campaignId) {
+        const state = directState.get(campaignId);
+        return !!(reserveAction && state && !state.fallback);
+    }
+
+    function secured(campaignId, ms) {
+        held.add(campaignId);
+        clearTries();
+        console.log(`[sg] direct save secured in ${ms}ms ${campaignId}`);
+        desktopNotice('Spot claim: secured',
+            `${location.origin}/campaigns/${campaignId}\nSaved ${(ms / 1000).toFixed(1)}s after the bot saw the spot.\nSubmit your entry before the hold runs out.`);
+    }
+
+    async function directClaim(campaignId) {
+        if (!reserveAction || alreadyHandled(campaignId) || Date.now() < vercelPauseUntil) return;
+        let state = directState.get(campaignId);
+        if (!state) {
+            state = { seenAt: Date.now(), tries: 0, nextAt: 0, running: false, done: false, fallback: false };
+            directState.set(campaignId, state);
+        }
+        if (state.running || state.done || state.fallback || Date.now() < state.nextAt) return;
+        state.running = true;
+        try {
+            let result = await postReserve(campaignId);
+            if (result.kind === 'stale' && await loadReserveAction()) result = await postReserve(campaignId);
+
+            if (result.kind === 'success') {
+                state.done = true;
+                secured(campaignId, Date.now() - state.seenAt);
+                return;
+            }
+            // the answer may be a refusal or unreadable while a hold exists, so check the account
+            await syncReservations();
+            if (held.has(campaignId)) {
+                state.done = true;
+                secured(campaignId, Date.now() - state.seenAt);
+                return;
+            }
+            if (result.kind === 'refused') {
+                console.log(`[sg] direct save refused: ${result.message} ${campaignId}`);
+                if (/already (entered|submitted)/i.test(result.message)) {
+                    markEntered(campaignId);
+                    return;
+                }
+                const live = await liveStatus(campaignId);
+                if (!live.ok) {
+                    const t = Date.now();
+                    state.nextAt = Math.max(t + 500, Math.min(live.retryAt, t + 30000));
+                    return;
+                }
+                state.tries += 1;
+                const giveUp = state.tries >= MAX_CLAIM_TRIES;
+                state.nextAt = Date.now() + (giveUp ? CONFIG.alertCooldownMs : DIRECT_RETRY_MS);
+                if (giveUp) state.tries = 0;
+                return;
+            }
+            if (Date.now() < vercelPauseUntil) return;
+            console.log(`[sg] direct save got no readable answer, using the campaign page ${campaignId}`);
+            state.fallback = true;
+            claimSpot(campaignId);
+        } finally {
+            state.running = false;
+        }
+    }
+
     async function resumeClaim() {
         let pending = null;
         try { pending = JSON.parse(gmGet(CLAIM_KEY, 'null') || 'null'); } catch (e) {}
@@ -859,7 +989,14 @@
         if (location.pathname.indexOf(pending.id) === -1) return;
         if (getTries(pending.id) >= MAX_CLAIM_TRIES) return;
         for (let i = 0; i < 60; i++) {
-            if (alreadyHandled(pending.id)) { clearTries(); return; }
+            if (alreadyHandled(pending.id)) {
+                clearTries();
+                if (held.has(pending.id)) {
+                    desktopNotice('Spot claim: secured',
+                        `${location.origin}/campaigns/${pending.id}\nSubmit your entry before the hold runs out.`);
+                }
+                return;
+            }
             const btn = findSaveButton(pending.id);
             if (btn) { clickAndConfirm(pending.id, btn); return; }
             await new Promise(r => setTimeout(r, 200));
@@ -898,12 +1035,13 @@
                     alertSentThisOpen.delete(id);
                     alertReopened.add(id);
                     alertNextCheck.delete(id);
+                    directState.delete(id);
                 }
             });
 
             spotCounts.forEach((n, id) => {
+                if (AUTO_CLAIM) directClaim(id);
                 if (alertChecking.has(id) || alertSentThisOpen.has(id) || alreadyHandled(id)) return;
-                if (now - alertOpenSince.get(id) < CONFIG.alertSettleMs) return;
                 if (!(AUTO_CLAIM && alertReopened.has(id)) && now - (alertLastSent.get(id) || 0) < CONFIG.alertCooldownMs) return;
                 if (now < (alertNextCheck.get(id) || 0)) return;
                 verifyAndAlert(id);
@@ -1035,6 +1173,7 @@
         while (true) {
             const started = Date.now();
             await pollCapacity();
+            alertTick(); // act on a new spot right away
             await sleep(Math.max(0, CONFIG.capacityPollMs - (Date.now() - started)));
         }
     }
@@ -1047,6 +1186,10 @@
         evaluateSession();
         await syncProfile();
         await syncReservations();
+        if (AUTO_CLAIM) {
+            loadReserveAction();
+            setInterval(loadReserveAction, CONFIG.maintenanceInterval);
+        }
         capacityLoop();
         resumeClaim();
 
