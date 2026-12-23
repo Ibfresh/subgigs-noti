@@ -14,6 +14,10 @@ const TG_API = (process.env.TELEGRAM_API || 'https://api.telegram.org').replace(
 const RESTART_HOURS = Number(process.env.RESTART_HOURS ?? 6);
 const STATUS_EVERY_MIN = Number(process.env.STATUS_EVERY_MIN ?? 0);
 const TG_VERBOSE = process.env.TELEGRAM_VERBOSE === '1';
+// shown under every message, so a second copy of the bot using the same Telegram token can be told apart
+const SENDER = process.env.RAILWAY_SERVICE_NAME
+  ? `${process.env.RAILWAY_SERVICE_NAME} on Railway`
+  : require('os').hostname();
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -39,7 +43,7 @@ async function telegram(text) {
     await fetch(`${TG_API}/bot${TG_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: TG_CHAT, text }),
+      body: JSON.stringify({ chat_id: TG_CHAT, text: `${text}\nSent by: ${SENDER}` }),
     });
   } catch (e) {
     log('telegram failed:', e.message);
@@ -106,6 +110,7 @@ async function sendStatus(reason) {
 async function listenForCommands() {
   if (!TG_TOKEN || !TG_CHAT) return;
   let offset = 0;
+  let lastConflict = 0;
   try {
     const r = await (await fetch(`${TG_API}/bot${TG_TOKEN}/getUpdates?offset=-1`)).json();
     if (r.ok && r.result.length) offset = r.result[r.result.length - 1].update_id + 1;
@@ -116,6 +121,11 @@ async function listenForCommands() {
       const res = await fetch(`${TG_API}/bot${TG_TOKEN}/getUpdates?timeout=50&offset=${offset}`);
       const data = await res.json();
       if (!data.ok) {
+        // Telegram answers 409 when another program is reading the same bot's messages
+        if (data.error_code === 409 && Date.now() - lastConflict > 10 * 60 * 1000) {
+          lastConflict = Date.now();
+          log('telegram conflict: another copy of this bot is using the same token:', data.description);
+        }
         await new Promise((r) => setTimeout(r, 10000));
         continue;
       }

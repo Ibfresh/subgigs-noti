@@ -235,11 +235,17 @@
         if (rows && rows[0]) userHasPriority = !!rows[0].has_priority_access;
     }
 
-    let reservationSyncing = false;
+    let reservationSync = null;
+    let lastPollMs = 0;
 
-    async function syncReservations() {
-        if (reservationSyncing) return;
-        reservationSyncing = true;
+    function syncReservations() {
+        if (!reservationSync) {
+            reservationSync = readReservations().finally(() => { reservationSync = null; });
+        }
+        return reservationSync;
+    }
+
+    async function readReservations() {
         try {
             const me = userId();
             const rows = await supabaseGet('/rest/v1/campaign_spot_reservations?select=campaign_id,profile_id,expires_at,released_at&released_at=is.null');
@@ -254,7 +260,6 @@
                 held.add(row.campaign_id);
             });
         } finally {
-            reservationSyncing = false;
             reservationsReady = true;
         }
     }
@@ -652,6 +657,7 @@
     async function pollCapacity() {
         if (capacityRunning || isLoginPage()) return;
         capacityRunning = true;
+        const startedAt = Date.now();
         try {
             const rows = await fetchOpenSpots();
             if (!rows) {
@@ -662,6 +668,7 @@
                 return;
             }
             capacityOkAt = Date.now();
+            lastPollMs = capacityOkAt - startedAt;
             spotCounts.clear();
             rows.forEach(row => {
                 const n = Number(row && row.spots_left);
@@ -883,11 +890,45 @@
         return actionLoading;
     }
 
+    function reserveResult(line) {
+        const match = line.match(/^[0-9a-f]+:(\{.*\})$/);
+        if (!match) return null;
+        let data = null;
+        try { data = JSON.parse(match[1]); } catch (e) { return null; }
+        if (typeof data.success === 'string' && data.success) return { kind: 'success', message: data.success };
+        if (typeof data.error === 'string' && data.error) return { kind: 'refused', message: data.error };
+        return null;
+    }
+
+    // Returns as soon as the line with the outcome arrives; the site may still be sending the redrawn page.
+    async function readReserve(response) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let rest = '';
+        for (;;) {
+            const { done, value } = await reader.read();
+            rest += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+            const lines = rest.split('\n');
+            rest = lines.pop();
+            for (const line of lines) {
+                const result = reserveResult(line);
+                if (!result) continue;
+                reader.cancel().catch(() => {});
+                return result;
+            }
+            if (done) return { kind: 'unknown' };
+        }
+    }
+
     async function postReserve(campaignId) {
         // same body React sends for the Save a spot form
         const body = new FormData();
         body.append('_1_campaignId', campaignId);
         body.append('0', '[{},"$K1"]');
+        const sentAt = Date.now();
+        let status = 'no answer';
+        let firstByte = null;
+        let result = { kind: 'unknown' };
         try {
             const response = await fetch(`${location.origin}/campaigns/${campaignId}`, {
                 method: 'POST',
@@ -898,23 +939,15 @@
                 headers: { 'Next-Action': reserveAction, Accept: 'text/x-component' },
                 body
             });
-            if (response.status === 429) {
-                noteVercelLimit();
-                return { kind: 'unknown' };
-            }
-            if (response.status >= 500) return { kind: 'down' };
-            if (response.status === 404) return { kind: 'stale' };
-            if (!response.ok) return { kind: 'unknown' };
-            for (const line of (await response.text()).split('\n')) {
-                const match = line.match(/^[0-9a-f]+:(\{.*\})$/);
-                if (!match) continue;
-                let data = null;
-                try { data = JSON.parse(match[1]); } catch (e) { continue; }
-                if (typeof data.success === 'string' && data.success) return { kind: 'success', message: data.success };
-                if (typeof data.error === 'string' && data.error) return { kind: 'refused', message: data.error };
-            }
+            firstByte = Date.now() - sentAt;
+            status = response.status;
+            if (response.status === 429) noteVercelLimit();
+            else if (response.status >= 500) result = { kind: 'down' };
+            else if (response.status === 404) result = { kind: 'stale' };
+            else if (response.ok) result = await readReserve(response);
         } catch (e) {}
-        return { kind: 'unknown' };
+        console.log(`[sg] save request: status=${status} site-replied=${firstByte == null ? '-' : firstByte + 'ms'} outcome-read=${Date.now() - sentAt}ms result=${result.kind} last-spot-check=${lastPollMs}ms ${campaignId}`);
+        return result;
     }
 
     function directHandles(campaignId) {
