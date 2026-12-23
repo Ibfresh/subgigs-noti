@@ -584,10 +584,11 @@
             cache: 'no-store',
             priority: 'high'
         });
-        if (response.status === 429 || response.status === 502 || response.status === 503) {
+        if (response.status === 429) {
             noteVercelLimit();
             return null;
         }
+        if (response.status >= 500) return null; // site down for a moment: try again, no pause
         const html = await response.text();
         if (String(response.url || '').includes('/login') || /sign in to subsgigs/i.test(html)) {
             goLogin();
@@ -897,10 +898,11 @@
                 headers: { 'Next-Action': reserveAction, Accept: 'text/x-component' },
                 body
             });
-            if (response.status === 429 || response.status === 502 || response.status === 503) {
+            if (response.status === 429) {
                 noteVercelLimit();
                 return { kind: 'unknown' };
             }
+            if (response.status >= 500) return { kind: 'down' };
             if (response.status === 404) return { kind: 'stale' };
             if (!response.ok) return { kind: 'unknown' };
             for (const line of (await response.text()).split('\n')) {
@@ -928,11 +930,27 @@
             `${location.origin}/campaigns/${campaignId}\nSaved ${(ms / 1000).toFixed(1)}s after the bot saw the spot.\nSubmit your entry before the hold runs out.`);
     }
 
+    const NOTE_GAP_MS = 10 * 60 * 1000;
+    const notedAt = new Map();
+
+    // one Telegram note per campaign and reason, so retries don't flood the chat
+    function noteNotSaved(campaignId, reason) {
+        const key = `${campaignId} ${reason}`;
+        if (Date.now() - (notedAt.get(key) || 0) < NOTE_GAP_MS) return;
+        notedAt.set(key, Date.now());
+        desktopNotice('Spot claim: not saved', `${location.origin}/campaigns/${campaignId}\n${reason}`);
+    }
+
+    function retryIn(campaignId, state, ms) {
+        state.nextAt = Date.now() + ms;
+        setTimeout(() => directClaim(campaignId), ms + 5);
+    }
+
     async function directClaim(campaignId) {
         if (!reserveAction || alreadyHandled(campaignId) || Date.now() < vercelPauseUntil) return;
         let state = directState.get(campaignId);
         if (!state) {
-            state = { seenAt: Date.now(), tries: 0, nextAt: 0, running: false, done: false, fallback: false };
+            state = { seenAt: Date.now(), tries: 0, downs: 0, openAt: 0, nextAt: 0, running: false, done: false, fallback: false };
             directState.set(campaignId, state);
         }
         if (state.running || state.done || state.fallback || Date.now() < state.nextAt) return;
@@ -953,18 +971,33 @@
                 secured(campaignId, Date.now() - state.seenAt);
                 return;
             }
+            if (result.kind === 'down' && state.downs < 2) {
+                state.downs += 1;
+                console.log(`[sg] site is down, trying again (${state.downs}/2) ${campaignId}`);
+                retryIn(campaignId, state, 700);
+                return;
+            }
             if (result.kind === 'refused') {
+                state.downs = 0;
                 console.log(`[sg] direct save refused: ${result.message} ${campaignId}`);
-                if (/already (entered|submitted)/i.test(result.message)) {
+                if (/already (entered|in\b|applied|pending|submitted)|entry.{0,20}pending/i.test(result.message)) {
                     markEntered(campaignId);
+                    noteNotSaved(campaignId, `You are already in: ${result.message}`);
                     return;
                 }
                 const live = await liveStatus(campaignId);
                 if (!live.ok) {
-                    const t = Date.now();
-                    state.nextAt = Math.max(t + 500, Math.min(live.retryAt, t + 30000));
+                    noteNotSaved(campaignId, `Not open to you yet. Will try at ${new Date(live.retryAt).toISOString().slice(11, 19)} UTC.`);
+                    scheduleClaim(campaignId, live.retryAt);
+                    state.nextAt = live.retryAt;
                     return;
                 }
+                // a hair early at the opening time: try again almost at once
+                if (state.openAt && Date.now() - state.openAt < 3000) {
+                    retryIn(campaignId, state, 250);
+                    return;
+                }
+                noteNotSaved(campaignId, result.message);
                 state.tries += 1;
                 const giveUp = state.tries >= MAX_CLAIM_TRIES;
                 state.nextAt = Date.now() + (giveUp ? CONFIG.alertCooldownMs : DIRECT_RETRY_MS);
@@ -978,6 +1011,105 @@
         } finally {
             state.running = false;
         }
+    }
+
+    // ---- timed claims: fire at the start time, or when priority access ends ----
+    const scheduled = new Map();
+
+    function scheduleClaim(campaignId, openAt) {
+        const planned = scheduled.get(campaignId);
+        if (planned && planned.at === openAt) return;
+        if (planned) clearTimeout(planned.timer);
+        const wait = openAt - Date.now();
+        if (wait <= 0 || wait > 60 * 60 * 1000) return;
+        const timer = setTimeout(() => {
+            if (alreadyHandled(campaignId)) return;
+            const old = directState.get(campaignId);
+            if (old && (old.done || old.running)) return;
+            directState.delete(campaignId);
+            directClaim(campaignId);
+            const state = directState.get(campaignId);
+            if (state) state.openAt = openAt;
+        }, wait);
+        scheduled.set(campaignId, { at: openAt, timer });
+        console.log(`[sg] claim planned in ${Math.round(wait / 1000)}s ${campaignId}`);
+    }
+
+    async function syncUpcoming() {
+        const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+        const rows = await supabaseGet(`/rest/v1/campaigns?select=id,live_at,priority_access_window_seconds&live_at=gt.${since}&order=live_at.asc&limit=20`);
+        (rows || []).forEach(row => {
+            if (!row || !isCampaignId(row.id) || alreadyHandled(row.id)) return;
+            const window = userHasPriority ? 0 : Number(row.priority_access_window_seconds) || 0;
+            const openAt = Date.parse(row.live_at) + window * 1000;
+            if (Number.isFinite(openAt)) scheduleClaim(row.id, openAt);
+        });
+    }
+
+    // ---- live push: the site's database says when a campaign goes live, without waiting for a poll ----
+    const pushed = new Set();
+    let pushWait = 1000;
+
+    function startPush() {
+        const session = readSession();
+        const token = session && session.access_token;
+        if (!token) {
+            setTimeout(startPush, 5000);
+            return;
+        }
+        const topic = 'realtime:public:campaigns';
+        const socket = new WebSocket(`${CONFIG.supabaseUrl.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${CONFIG.supabaseKey}&vsn=1.0.0`);
+        let ref = 1;
+        let beat = 0;
+        let sentToken = token;
+        const send = (to, event, payload) => socket.send(JSON.stringify({ topic: to, event, payload, ref: String(ref++) }));
+
+        socket.onopen = () => {
+            send(topic, 'phx_join', {
+                config: { postgres_changes: [{ event: '*', schema: 'public', table: 'campaigns' }] },
+                access_token: token
+            });
+            beat = setInterval(() => {
+                send('phoenix', 'heartbeat', {});
+                const now = (readSession() || {}).access_token;
+                if (now && now !== sentToken) {
+                    sentToken = now;
+                    send(topic, 'access_token', { access_token: now });
+                }
+            }, 25000);
+        };
+        socket.onmessage = event => {
+            let message = null;
+            try { message = JSON.parse(event.data); } catch (e) { return; }
+            const payload = message.payload || {};
+            if (message.event === 'phx_reply' && message.topic === topic) {
+                if (payload.status === 'ok') {
+                    pushWait = 1000;
+                    console.log('[sg] live push connected');
+                } else {
+                    console.log('[sg] live push refused, polling carries on');
+                    socket.close();
+                }
+            } else if (message.event === 'system' && payload.status === 'error') {
+                console.log(`[sg] live push unavailable, polling carries on: ${String(payload.message).slice(0, 120)}`);
+            } else if (message.event === 'postgres_changes') {
+                const record = (payload.data || {}).record || {};
+                if (record.status !== 'live' || !isCampaignId(record.id)) return;
+                pollCapacity().then(alertTick);
+                if (!AUTO_CLAIM || !reservationsReady || pushed.has(record.id) || spotCounts.has(record.id)) return;
+                if (Date.parse(record.live_at) > Date.now()) return; // syncUpcoming times this one
+                pushed.add(record.id);
+                console.log(`[sg] live push: campaign is live ${record.id}`);
+                directClaim(record.id);
+            } else if ((message.event === 'phx_error' || message.event === 'phx_close') && message.topic === topic) {
+                socket.close();
+            }
+        };
+        socket.onclose = () => {
+            clearInterval(beat);
+            setTimeout(startPush, pushWait);
+            pushWait = Math.min(pushWait * 2, 60000);
+        };
     }
 
     async function resumeClaim() {
@@ -1192,6 +1324,13 @@
         }
         capacityLoop();
         resumeClaim();
+        if (!isLoginPage()) {
+            startPush();
+            if (AUTO_CLAIM) {
+                syncUpcoming();
+                setInterval(syncUpcoming, 5000);
+            }
+        }
 
         setInterval(syncReservations, 2000);
         setInterval(maintenance, CONFIG.maintenanceInterval);
