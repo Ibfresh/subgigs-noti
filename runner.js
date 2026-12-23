@@ -77,7 +77,7 @@ function healthOf(hud) {
   if (/LOGIN FAILED|SET LOGIN|SIGNED OUT|REJECTED/.test(hud)) return '🔴 login problem';
   if (/PAUSED|VERCEL/.test(hud)) return '🟠 paused: the site said too many requests';
   if (/FEED DOWN/.test(hud)) return '🟠 spot feed not responding';
-  if (/SNAG|TOKEN RISK|RENEW|AUTO LOGIN/.test(hud)) return '🟡 renewing login';
+  if (/SNAG|TOKEN RISK|RENEWING|AUTO LOGIN/.test(hud)) return '🟡 renewing login';
   return '🟢 running';
 }
 
