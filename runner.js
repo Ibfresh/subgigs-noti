@@ -154,7 +154,7 @@ function onHud(text) {
 
 function buildInitScript() {
   const userscript = fs.readFileSync(path.join(__dirname, 'subgigs_script.js'), 'utf8');
-  const env = JSON.stringify({ host: HOST, user: USER, pass: PASS, autoClaim: /^(1|true|yes|on)$/i.test(String(process.env.AUTO_CLAIM || '')) });
+  const env = JSON.stringify({ host: HOST, user: USER, pass: PASS, autoClaim: !/^(0|false|no|off)$/i.test(String(process.env.AUTO_CLAIM || '1')) });
 
   return (
     '(() => {\n' +
