@@ -23,6 +23,8 @@ let page = null;
 let lastHud = '';
 let startedAt = 0;
 let restarting = false;
+let siteDown = false;
+let siteReloads = 0;
 const warnedOnce = new Set();
 const processStartedAt = Date.now();
 const stats = { alerts: 0, lastAlert: null, restarts: 0 };
@@ -69,7 +71,7 @@ function ago(ms) {
 function healthOf(hud) {
   if (!hud) return '⚪ no badge yet (page still loading?)';
   if (/LOGIN FAILED|SET LOGIN|SIGNED OUT|REJECTED/.test(hud)) return '🔴 login problem';
-  if (/PAUSED|VERCEL/.test(hud)) return '🟠 paused by Vercel rate limit';
+  if (/PAUSED|VERCEL/.test(hud)) return '🟠 paused: the site said too many requests';
   if (/FEED DOWN/.test(hud)) return '🟠 spot feed not responding';
   if (/SNAG|TOKEN RISK|RENEW|AUTO LOGIN/.test(hud)) return '🟡 renewing login';
   return '🟢 running';
@@ -252,6 +254,21 @@ async function launch() {
     log('page crashed — restarting browser');
     restart();
   });
+  // The site is sometimes down for a moment; a reload or two is all it needs.
+  siteDown = false;
+  siteReloads = 0;
+  const current = page;
+  current.on('response', (res) => {
+    if (!res.request().isNavigationRequest() || res.frame() !== current.mainFrame()) return;
+    siteDown = res.status() >= 500;
+    if (!siteDown) {
+      siteReloads = 0;
+    } else if (siteReloads < 2) {
+      siteReloads += 1;
+      log(`site answered ${res.status()}, reloading (${siteReloads}/2)`);
+      setTimeout(() => current.reload({ waitUntil: 'domcontentloaded' }).catch(() => {}), 1500);
+    }
+  });
   page.on('dialog', (d) => d.dismiss().catch(() => {}));
   page.on('console', (msg) => {
     const t = msg.text();
@@ -261,7 +278,16 @@ async function launch() {
   startedAt = Date.now();
   lastHud = '';
   log(`opening ${START}`);
-  await page.goto(START, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await current.goto(START, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      break;
+    } catch (e) {
+      if (attempt >= 3) throw e;
+      log('could not open the site, trying again:', e.message);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
 }
 
 async function restart() {
@@ -293,6 +319,12 @@ async function watchdog() {
     if (RESTART_HOURS > 0 && Date.now() - startedAt > RESTART_HOURS * 3600e3 && !busy()) {
       log('scheduled browser refresh');
       return restart();
+    }
+
+    if (siteDown) {
+      log('site still down, reloading');
+      await page.goto(START, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      return;
     }
 
     const url = new URL(page.url());
