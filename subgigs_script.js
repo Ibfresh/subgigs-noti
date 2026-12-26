@@ -583,14 +583,14 @@
         setHud(`PAUSED ${Math.ceil(wait / 1000)}s`);
     }
 
-    async function fetchHtml(url) {
+    async function fetchHtml(url, { pauseOnLimit = true } = {}) {
         const response = await fetch(url, {
             credentials: 'include',
             cache: 'no-store',
             priority: 'high'
         });
         if (response.status === 429) {
-            noteVercelLimit();
+            if (pauseOnLimit) noteVercelLimit();
             return null;
         }
         if (response.status >= 500) return null; // site down for a moment: try again, no pause
@@ -869,7 +869,8 @@
     function loadReserveAction() {
         if (actionLoading) return actionLoading;
         actionLoading = (async () => {
-            const html = await fetchHtml(`${location.origin}/campaigns`);
+            // a refused background read must not stop spots being saved
+            const html = await fetchHtml(`${location.origin}/campaigns`, { pauseOnLimit: false });
             if (html == null) return false;
             const chunks = [...new Set(html.match(/\/_next\/static\/chunks\/[A-Za-z0-9_~.\-/]+?\.js/g) || [])];
             const found = await Promise.all(chunks.map(async path => {
@@ -1040,6 +1041,7 @@
             if (Date.now() < vercelPauseUntil) return;
             console.log(`[sg] direct save got no readable answer, using the campaign page ${campaignId}`);
             state.fallback = true;
+            loadReserveAction(); // the request id may be out of date
             claimSpot(campaignId);
         } finally {
             state.running = false;
@@ -1353,7 +1355,8 @@
         await syncReservations();
         if (AUTO_CLAIM) {
             loadReserveAction();
-            setInterval(loadReserveAction, CONFIG.maintenanceInterval);
+            // only until there is an id; after that it is re-read when a save shows it is out of date
+            setInterval(() => { if (!reserveAction) loadReserveAction(); }, CONFIG.maintenanceInterval);
         }
         capacityLoop();
         resumeClaim();
