@@ -128,6 +128,20 @@ async function sendStatus(reason) {
   if (!(shot && (await telegramPhoto(shot, caption)))) await telegram(caption);
 }
 
+// these are carried out by the userscript inside the page
+async function runCommand(name, arg) {
+  log(`[command] /${name} ${arg}`);
+  let reply = null;
+  try {
+    if (page && !page.isClosed() && !restarting) {
+      reply = await page.evaluate(([n, a]) => (window.__sgCommand ? window.__sgCommand(n, a) : null), [name, arg]);
+    }
+  } catch (e) {
+    log('command failed:', e.message);
+  }
+  await telegram(reply || 'The bot is still loading its page. Send that again in a minute.');
+}
+
 async function listenForCommands() {
   if (!TG_TOKEN || !TG_CHAT) return;
   let offset = 0;
@@ -155,6 +169,8 @@ async function listenForCommands() {
         const msg = u.message;
         if (!msg || String(msg.chat.id) !== String(TG_CHAT)) continue;
         if (/^\/status\b/i.test(msg.text || '')) sendStatus('on request');
+        const command = (msg.text || '').match(/^\/(retry|watchall|list|stop)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
+        if (command) runCommand(command[1].toLowerCase(), command[2] || '');
       }
     } catch (e) {
       await new Promise((r) => setTimeout(r, 10000));

@@ -1034,7 +1034,8 @@
                 noteNotSaved(campaignId, result.message);
                 state.tries += 1;
                 const giveUp = state.tries >= MAX_CLAIM_TRIES;
-                state.nextAt = Date.now() + (giveUp ? CONFIG.alertCooldownMs : DIRECT_RETRY_MS);
+                const rest = manual.has(campaignId) ? MANUAL_REST_MS : CONFIG.alertCooldownMs;
+                state.nextAt = Date.now() + (giveUp ? rest : DIRECT_RETRY_MS);
                 if (giveUp) state.tries = 0;
                 return;
             }
@@ -1046,6 +1047,133 @@
         } finally {
             state.running = false;
         }
+    }
+
+    // ---- campaigns picked from Telegram (/retry, /watchall): tried until saved, entered or no longer live ----
+    const MANUAL_KEY = 'sg_manual';
+    const MANUAL_REST_MS = 30 * 1000; // pause after MAX_CLAIM_TRIES refusals, so a stuck campaign does not flood the site
+    const MANUAL_CHECK_MS = 10 * 1000;
+    const manual = new Map();
+
+    // not live yet, as opposed to over: the start time is ahead (or has only just passed)
+    function upcoming(row) {
+        return !!row && Date.parse(row.live_at) > Date.now() - 5 * 60 * 1000;
+    }
+
+    function loadManual() {
+        try {
+            const list = JSON.parse(gmGet(MANUAL_KEY, '[]') || '[]');
+            list.forEach(e => { if (e && isCampaignId(e.id)) manual.set(e.id, { seenLive: !!e.seenLive, gone: 0 }); });
+        } catch (e) {}
+    }
+
+    function saveManual() {
+        gmSet(MANUAL_KEY, JSON.stringify([...manual].map(([id, e]) => ({ id, seenLive: e.seenLive }))));
+    }
+
+    function addManual(campaignId, live) {
+        manual.set(campaignId, { seenLive: live, gone: 0 });
+        // forget an earlier cooldown so the next try is immediate
+        const state = directState.get(campaignId);
+        if (state && !state.running) directState.delete(campaignId);
+    }
+
+    function dropHandled() {
+        let dropped = false;
+        manual.forEach((e, id) => { if (alreadyHandled(id)) dropped = manual.delete(id); });
+        if (dropped) saveManual();
+    }
+
+    async function checkManual() {
+        if (!manual.size) return;
+        if (!reserveAction) loadReserveAction();
+        const ids = [...manual.keys()];
+        const rows = await supabaseGet(`/rest/v1/campaigns?select=id,status,live_at&id=in.(${ids.join(',')})`);
+        if (!rows) return;
+        const found = new Map(rows.map(row => [row.id, row]));
+        const ended = [];
+        ids.forEach(id => {
+            const e = manual.get(id);
+            if (!e) return;
+            const row = found.get(id);
+            if (row && row.status === 'live') {
+                e.seenLive = true;
+                e.gone = 0;
+            } else if ((e.seenLive || !upcoming(row)) && ++e.gone >= 2) {
+                manual.delete(id);
+                ended.push(`${location.origin}/campaigns/${id}`);
+            }
+        });
+        saveManual();
+        if (ended.length) desktopNotice('Spot claim: stopped trying', `No longer live:\n${ended.join('\n')}`);
+    }
+
+    async function retryCommand(arg) {
+        const match = String(arg).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+        if (!match) return 'Send /retry followed by the campaign link.';
+        const id = match[0].toLowerCase();
+        await syncReservations();
+        if (alreadyHandled(id)) return 'That campaign is already yours (saved or entered).';
+        const rows = await supabaseGet(`/rest/v1/campaigns?select=id,status,live_at&id=eq.${id}`);
+        if (!rows) return 'Could not read the campaign (signing in again?). Send it again in a minute.';
+        if (!rows.length) return 'I could not find that campaign.';
+        const live = rows[0].status === 'live';
+        if (!live && !upcoming(rows[0])) return 'That campaign is not live anymore, so I am not retrying it.';
+        addManual(id, live);
+        saveManual();
+        loadReserveAction();
+        const now = !live ? 'It is not live yet; I will try when it is.'
+            : spotCounts.has(id) ? 'It has a spot open, trying now.'
+            : 'It is full; I will try the moment a spot opens.';
+        return `Retrying ${location.origin}/campaigns/${id}\n${now}`;
+    }
+
+    async function watchAllCommand() {
+        await syncReservations();
+        const rows = await supabaseGet('/rest/v1/campaigns?select=id&status=eq.live');
+        if (!rows) return 'Could not read the campaigns (signing in again?). Send /watchall again in a minute.';
+        const ids = rows.map(row => row.id).filter(isCampaignId);
+        const wanted = ids.filter(id => !alreadyHandled(id));
+        wanted.forEach(id => addManual(id, true));
+        saveManual();
+        loadReserveAction();
+        const open = wanted.filter(id => spotCounts.has(id)).length;
+        return [
+            `Live campaigns: ${ids.length}`,
+            `Already yours: ${ids.length - wanted.length}`,
+            `Spot open, trying now: ${open}`,
+            `Full, watching for a spot: ${wanted.length - open}`
+        ].join('\n');
+    }
+
+    function listCommand() {
+        if (!manual.size) return 'Not retrying any campaigns.';
+        const lines = [...manual.keys()].slice(0, 20).map(id =>
+            `${spotCounts.has(id) ? 'open' : 'waiting'}: ${location.origin}/campaigns/${id}`);
+        if (manual.size > 20) lines.push(`and ${manual.size - 20} more`);
+        return [`Retrying ${manual.size}:`, ...lines].join('\n');
+    }
+
+    function stopCommand(arg) {
+        const count = manual.size;
+        if (/^all$/i.test(String(arg).trim())) {
+            manual.clear();
+            saveManual();
+            return `Stopped retrying ${count} campaign(s).`;
+        }
+        const match = String(arg).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+        if (!match) return 'Send /stop followed by the campaign link, or /stop all.';
+        if (!manual.delete(match[0].toLowerCase())) return 'I was not retrying that campaign.';
+        saveManual();
+        return 'Stopped retrying it.';
+    }
+
+    function runCommand(name, arg) {
+        if (name === 'retry') return retryCommand(arg);
+        if (name === 'watchall') return watchAllCommand();
+        if (name === 'list') return listCommand();
+        if (name === 'stop') return stopCommand(arg);
+        return null;
     }
 
     // ---- timed claims: fire at the start time, or when priority access ends ----
@@ -1183,6 +1311,7 @@
                 if (hudMode.startsWith('PAUSED')) setHud('WATCHING');
             }
             if (!reservationsReady) return;
+            dropHandled();
             if (now - capacityOkAt > CONFIG.alertFreshMs) return;
 
             spotCounts.forEach((n, id) => {
@@ -1207,7 +1336,7 @@
             });
 
             spotCounts.forEach((n, id) => {
-                if (AUTO_CLAIM) directClaim(id);
+                if (AUTO_CLAIM || manual.has(id)) directClaim(id);
                 if (alertChecking.has(id) || alertSentThisOpen.has(id) || alreadyHandled(id)) return;
                 if (!(AUTO_CLAIM && alertReopened.has(id)) && now - (alertLastSent.get(id) || 0) < CONFIG.alertCooldownMs) return;
                 if (now < (alertNextCheck.get(id) || 0)) return;
@@ -1358,8 +1487,11 @@
             // only until there is an id; after that it is re-read when a save shows it is out of date
             setInterval(() => { if (!reserveAction) loadReserveAction(); }, CONFIG.maintenanceInterval);
         }
+        loadManual();
         capacityLoop();
         resumeClaim();
+        unsafeWindow.__sgCommand = runCommand;
+        setInterval(checkManual, MANUAL_CHECK_MS);
         if (!isLoginPage()) {
             startPush();
             if (AUTO_CLAIM) {
