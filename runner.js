@@ -31,6 +31,10 @@ let startedAt = 0;
 let restarting = false;
 let siteDown = false;
 let siteReloads = 0;
+// the host's "could not verify your browser" page
+const BLOCKED_RE = /Failed to verify your browser|Vercel Security Checkpoint/i;
+let blockedChecks = 0;
+let blocked = false;
 const warnedOnce = new Set();
 const processStartedAt = Date.now();
 const stats = { alerts: 0, lastAlert: null, restarts: 0 };
@@ -104,7 +108,7 @@ async function sendStatus(reason) {
   try { url = page && !page.isClosed() ? new URL(page.url()).pathname : 'no page'; } catch (e) {}
   const caption = [
     `SubsGigs bot — ${reason}`,
-    healthOf(lastHud),
+    blocked ? '🔴 blocked by the site’s browser check' : healthOf(lastHud),
     `Badge: ${hud || '—'}`,
     `Page: ${url}`,
     `Up: ${ago(Date.now() - processStartedAt)} (browser ${ago(Date.now() - startedAt)}, ${stats.restarts} refreshes)`,
@@ -343,6 +347,35 @@ function busy() {
   return /AUTO LOGIN|RENEWING/.test(lastHud);
 }
 
+// A check that is still running can pass by itself, so only act when the page is still there later.
+// Two reloads, then tell the user and leave it: the scheduled refresh is the next try.
+async function checkBlocked() {
+  const text = await page.evaluate(() => `${document.title}\n${document.body ? document.body.innerText : ''}`);
+  if (!BLOCKED_RE.test(text)) {
+    blockedChecks = 0;
+    if (blocked) {
+      blocked = false;
+      announce('SubsGigs bot', 'The site let the bot back in.', 3);
+    }
+    return false;
+  }
+  blockedChecks += 1;
+  if (blockedChecks === 2 || blockedChecks === 3) {
+    log(`browser check page, reloading (${blockedChecks - 1}/2)`);
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
+  } else if (blockedChecks >= 4 && !blocked) {
+    blocked = true;
+    announce('SubsGigs bot blocked', 'The site could not verify the bot\'s browser, so it cannot save spots. Claim by hand for now.', 5);
+  }
+  return true;
+}
+
+function announce(title, text, priority) {
+  log(`[notify] ${title} — ${text}`);
+  telegram(`${title}\n${text}`);
+  ntfy(title, text, priority);
+}
+
 async function watchdog() {
   if (restarting) return;
   try {
@@ -358,6 +391,8 @@ async function watchdog() {
       await page.goto(START, { waitUntil: 'domcontentloaded', timeout: 60000 });
       return;
     }
+
+    if (await checkBlocked()) return;
 
     const url = new URL(page.url());
     const onSite = url.hostname === HOST;
