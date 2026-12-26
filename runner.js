@@ -11,6 +11,8 @@ const PASS = String(process.env.SG_PASSWORD || '');
 const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const TG_CHAT = process.env.TELEGRAM_CHAT_ID || '';
 const TG_API = (process.env.TELEGRAM_API || 'https://api.telegram.org').replace(/\/+$/, '');
+const NTFY_TOPIC = String(process.env.NTFY_TOPIC || '').trim();
+const NTFY_SERVER = (process.env.NTFY_SERVER || 'https://ntfy.sh').replace(/\/+$/, '');
 const RESTART_HOURS = Number(process.env.RESTART_HOURS ?? 6);
 const STATUS_EVERY_MIN = Number(process.env.STATUS_EVERY_MIN ?? 0);
 const TG_VERBOSE = process.env.TELEGRAM_VERBOSE === '1';
@@ -47,6 +49,21 @@ async function telegram(text) {
     });
   } catch (e) {
     log('telegram failed:', e.message);
+  }
+}
+
+async function ntfy(title, text, priority = 3) {
+  if (!NTFY_TOPIC) return;
+  const link = String(text).match(/https?:\/\/\S+/);
+  try {
+    const res = await fetch(NTFY_SERVER, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: NTFY_TOPIC, title, message: String(text), priority, click: link ? link[0] : undefined }),
+    });
+    if (!res.ok) log('ntfy failed:', res.status);
+  } catch (e) {
+    log('ntfy failed:', e.message);
   }
 }
 
@@ -149,7 +166,11 @@ function onNotify(title, text) {
     stats.alerts += 1;
     stats.lastAlert = Date.now();
   }
-  if (TG_VERBOSE || TELEGRAM_TITLES.some((re) => re.test(title))) telegram(`${title}\n${text}`);
+  if (TG_VERBOSE || TELEGRAM_TITLES.some((re) => re.test(title))) {
+    telegram(`${title}\n${text}`);
+    // loudest for an open or saved spot, normal for the rest
+    ntfy(title, text, /^spots available/i.test(title) || /secured/i.test(title) ? 5 : 3);
+  }
 }
 
 function onHud(text) {
@@ -160,6 +181,7 @@ function onHud(text) {
     if (text.includes(bad) && !warnedOnce.has(bad)) {
       warnedOnce.add(bad);
       telegram(`SubsGigs bot: ${bad}. Check SG_USERNAME / SG_PASSWORD on Railway.`);
+      ntfy('SubsGigs bot', `${bad}. Check SG_USERNAME / SG_PASSWORD on Railway.`, 4);
     }
   }
 }

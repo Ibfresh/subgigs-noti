@@ -11,4 +11,6 @@ Set these four variables in your Railway service under **Variables**. All four a
 | `TELEGRAM_BOT_TOKEN` | The token for your own Telegram bot (from @BotFather) | Identifies the bot that sends you alerts. Without it, no alerts are delivered. |
 | `TELEGRAM_CHAT_ID` | The chat ID of the Telegram chat that should receive alerts | Decides where alerts go. The bot also only answers commands (such as `/status`) from this chat. |
 
+**Optional:** set `NTFY_TOPIC` to get the same alerts in the [ntfy](https://ntfy.sh) app. Use the topic you subscribed to there, and pick a long, hard-to-guess name, because anyone who knows it can read the alerts. `NTFY_SERVER` changes the server (default `https://ntfy.sh`).
+
 If `SG_USERNAME` or `SG_PASSWORD` is missing, the bot stops at startup. If `TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHAT_ID` is missing, the bot still runs but sends nothing.
