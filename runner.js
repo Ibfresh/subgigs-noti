@@ -14,6 +14,7 @@ const TG_API = (process.env.TELEGRAM_API || 'https://api.telegram.org').replace(
 const NTFY_TOPIC = String(process.env.NTFY_TOPIC || '').trim();
 const NTFY_SERVER = (process.env.NTFY_SERVER || 'https://ntfy.sh').replace(/\/+$/, '');
 const RESTART_HOURS = Number(process.env.RESTART_HOURS ?? 6);
+const REFRESH_REPORT_MS = Number(process.env.REFRESH_REPORT_MS ?? 45000);
 const STATUS_EVERY_MIN = Number(process.env.STATUS_EVERY_MIN ?? 0);
 const TG_VERBOSE = process.env.TELEGRAM_VERBOSE === '1';
 // shown under every message, so a second copy of the bot using the same Telegram token can be told apart
@@ -142,6 +143,17 @@ async function runCommand(name, arg) {
   await telegram(reply || 'The bot is still loading its page. Send that again in a minute.');
 }
 
+// a fresh browser, the same as the scheduled refresh, then a report on how it came up
+async function refreshCommand() {
+  log('[command] /refresh');
+  if (restarting) return telegram('Already refreshing.');
+  await telegram('Refreshing the browser. A report follows in about a minute.');
+  blockedChecks = 0;
+  await restart();
+  // long enough for the page to sign in and for the watchdog to look for the browser check
+  setTimeout(() => sendStatus('after /refresh'), REFRESH_REPORT_MS);
+}
+
 async function listenForCommands() {
   if (!TG_TOKEN || !TG_CHAT) return;
   let offset = 0;
@@ -171,6 +183,7 @@ async function listenForCommands() {
         if (/^\/status\b/i.test(msg.text || '')) sendStatus('on request');
         const command = (msg.text || '').match(/^\/(retry|watchall|list|stop)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
         if (command) runCommand(command[1].toLowerCase(), command[2] || '');
+        if (/^\/refresh\b/i.test(msg.text || '')) refreshCommand();
       }
     } catch (e) {
       await new Promise((r) => setTimeout(r, 10000));

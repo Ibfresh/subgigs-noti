@@ -20,6 +20,7 @@ If `SG_USERNAME` or `SG_PASSWORD` is missing, the bot stops at startup. If `TELE
 | Command | What it does |
 | --- | --- |
 | `/status` | Screenshot and health report. |
+| `/refresh` | Restarts the bot's browser and sends a report about a minute later. Use it when `/status` says the bot is blocked or stuck. |
 | `/retry <campaign link>` | Keeps trying to save a spot on that campaign until it is saved, you are already entered, or it is no longer live. |
 | `/watchall` | Does the same for every live campaign that is not already yours. |
 | `/list` | Shows the campaigns being retried. |
